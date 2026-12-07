@@ -31,9 +31,50 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
   const [remoteStream, setRemoteStream] = useState(null);
   const [webrtcStatus, setWebrtcStatus] = useState("new");
   const remoteStreamRef = useRef(null);
+  const localStreamRef = useRef(localStream);
+  localStreamRef.current = localStream;
   const pendingCandidates = useRef([]);
-  const hasCreatedOffer = useRef(false);
-  const [pcReady, setPcReady] = useState(false);
+  const offeredCandidateSocketIdRef = useRef(null);
+  const makingOfferRef = useRef(false);
+  const ignoreOfferRef = useRef(false);
+  const [pcVersion, setPcVersion] = useState(0);
+
+  const attachLocalTracksToPc = async (pc, stream) => {
+    if (!pc || !stream || pc.signalingState === "closed") return false;
+
+    let needsRenegotiation = false;
+    const transceivers = pc.getTransceivers();
+
+    for (const track of stream.getTracks()) {
+      // Prefer an already-negotiated transceiver (mid !== null) so we never
+      // attach media to an unused mid=null transceiver on the answerer.
+      const transceiver =
+        transceivers.find(
+          (item) => !item.stopped && item.mid !== null && item.receiver.track?.kind === track.kind
+        ) ||
+        transceivers.find(
+          (item) => !item.stopped && item.receiver.track?.kind === track.kind
+        );
+
+      if (transceiver) {
+        await transceiver.sender.replaceTrack(track);
+        if (transceiver.direction !== "sendrecv") {
+          transceiver.direction = "sendrecv";
+        }
+        if (pc.remoteDescription && transceiver.currentDirection !== "sendrecv") {
+          needsRenegotiation = true;
+        }
+      } else if (!pc.getSenders().some((sender) => sender.track === track)) {
+        pc.addTrack(track, stream);
+        if (pc.remoteDescription) {
+          needsRenegotiation = true;
+        }
+      }
+      console.log("[WebRTC] Attached local track:", track.kind);
+    }
+
+    return needsRenegotiation;
+  };
 
   // ─── Effect 1: Create PeerConnection + wire socket signaling ─────────
   useEffect(() => {
@@ -46,22 +87,27 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
     const pc = new RTCPeerConnection(rtcConfig);
     peerConnectionRef.current = pc;
     remoteStreamRef.current = new MediaStream();
-    hasCreatedOffer.current = false;
+    offeredCandidateSocketIdRef.current = null;
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
     pendingCandidates.current = [];
+    const isPolite = user?.role === "candidate";
 
     console.log("[WebRTC] PeerConnection created");
 
-    // Negotiate both media directions up front so a slow mobile permission
-    // prompt cannot leave the call permanently without a media section.
-    const outgoingStream = new MediaStream();
-    for (const kind of ["audio", "video"]) {
-      try {
-        pc.addTransceiver(kind, {
-          direction: "sendrecv",
-          streams: [outgoingStream],
-        });
-      } catch (err) {
-        console.warn(`[WebRTC] Could not prepare ${kind} transceiver:`, err.message);
+    // Pre-create sendrecv transceivers on the offerer (interviewer) so both
+    // audio and video m-lines are always present even before local media is ready.
+    if (user?.role === "interviewer") {
+      const outgoingStream = new MediaStream();
+      for (const kind of ["audio", "video"]) {
+        try {
+          pc.addTransceiver(kind, {
+            direction: "sendrecv",
+            streams: [outgoingStream],
+          });
+        } catch (err) {
+          console.warn(`[WebRTC] Could not prepare ${kind} transceiver:`, err.message);
+        }
       }
     }
 
@@ -74,12 +120,17 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
 
     // --- Remote tracks ---
     pc.ontrack = (event) => {
-      console.log("[WebRTC] Remote track received");
-      const sourceTracks = event.streams?.[0]?.getTracks() || remoteStreamRef.current.getTracks();
-      if (!sourceTracks.some((track) => track.id === event.track.id)) {
-        sourceTracks.push(event.track);
+      console.log("[WebRTC] Remote track received:", event.track.kind);
+      const trackMap = new Map();
+      for (const t of remoteStreamRef.current?.getTracks() || []) {
+        trackMap.set(t.id, t);
       }
-      const stream = new MediaStream(sourceTracks);
+      for (const t of event.streams?.[0]?.getTracks() || []) {
+        trackMap.set(t.id, t);
+      }
+      trackMap.set(event.track.id, event.track);
+
+      const stream = new MediaStream(Array.from(trackMap.values()));
       remoteStreamRef.current = stream;
       setRemoteStream(stream);
     };
@@ -98,10 +149,31 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
     const handleOffer = async ({ offer }) => {
       try {
         console.log("[WebRTC] Received offer");
+        const offerCollision =
+          makingOfferRef.current || pc.signalingState !== "stable";
+
+        ignoreOfferRef.current = !isPolite && offerCollision;
+        if (ignoreOfferRef.current) {
+          console.log("[WebRTC] Ignoring colliding offer (impolite peer)");
+          return;
+        }
+
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
+
+        // Ensure all negotiated transceivers are sendrecv and have local tracks attached
+        // before creating the answer.
+        for (const transceiver of pc.getTransceivers()) {
+          if (!transceiver.stopped && transceiver.direction !== "sendrecv") {
+            transceiver.direction = "sendrecv";
+          }
+        }
+        if (localStreamRef.current) {
+          await attachLocalTracksToPc(pc, localStreamRef.current);
+        }
+
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        socket.emit("webrtc-answer", { interviewId, answer });
+        socket.emit("webrtc-answer", { interviewId, answer: pc.localDescription });
         console.log("[WebRTC] Answer sent");
 
         // Flush queued ICE candidates
@@ -137,7 +209,9 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
           pendingCandidates.current.push(ice);
         }
       } catch (err) {
-        console.error("[WebRTC] Error adding ICE candidate:", err);
+        if (!ignoreOfferRef.current) {
+          console.error("[WebRTC] Error adding ICE candidate:", err);
+        }
       }
     };
 
@@ -145,7 +219,7 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
     socket.on("webrtc-answer", handleAnswer);
     socket.on("webrtc-ice-candidate", handleIceCandidate);
 
-    setPcReady(true);
+    setPcVersion((v) => v + 1);
 
     // Cleanup
     return () => {
@@ -155,47 +229,43 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
       socket.off("webrtc-ice-candidate", handleIceCandidate);
       pc.close();
       peerConnectionRef.current = null;
-      setPcReady(false);
       setRemoteStream(null);
       remoteStreamRef.current = null;
       setWebrtcStatus("new");
       pendingCandidates.current = [];
-      hasCreatedOffer.current = false;
+      offeredCandidateSocketIdRef.current = null;
+      makingOfferRef.current = false;
+      ignoreOfferRef.current = false;
     };
   }, [interviewId, user?.id, user?.role, connectionState]);
 
   // ─── Effect 2: Add local tracks to the existing PC ───────────────────
   useEffect(() => {
     const pc = peerConnectionRef.current;
-    if (!pc || !localStream) return;
+    if (!pc || !localStream || pcVersion === 0) return;
 
     let cancelled = false;
     const attachTracks = async () => {
-      for (const track of localStream.getTracks()) {
-        const transceiver = pc.getTransceivers().find(
-          (item) => item.receiver.track.kind === track.kind
-        );
-        try {
-          if (transceiver) {
-            await transceiver.sender.replaceTrack(track);
-            transceiver.direction = "sendrecv";
-          } else if (!pc.getSenders().some((sender) => sender.track === track)) {
-            pc.addTrack(track, localStream);
-          }
-          if (!cancelled) console.log("[WebRTC] Attached local track:", track.kind);
-        } catch (err) {
-          if (!cancelled) {
-            console.error(`[WebRTC] Failed to attach local ${track.kind} track:`, err);
+      try {
+        const needsRenegotiation = await attachLocalTracksToPc(pc, localStream);
+        if (cancelled) return;
+
+        if (needsRenegotiation && pc.signalingState === "stable" && !makingOfferRef.current) {
+          makingOfferRef.current = true;
+          try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            const socket = getSocket();
+            socket.emit("webrtc-offer", { interviewId, offer: pc.localDescription });
+            console.log("[WebRTC] Renegotiation offer sent");
+          } finally {
+            makingOfferRef.current = false;
           }
         }
-      }
-
-      if (!cancelled) {
-        pc.getTransceivers().forEach((transceiver) => {
-          if (transceiver.receiver.track.kind === "audio" || transceiver.receiver.track.kind === "video") {
-            transceiver.direction = "sendrecv";
-          }
-        });
+      } catch (err) {
+        if (!cancelled) {
+          console.error("[WebRTC] Failed to attach local tracks:", err);
+        }
       }
     };
 
@@ -203,42 +273,45 @@ export const useWebRTC = ({ interviewId, user, localStream, connectionState, roo
     return () => {
       cancelled = true;
     };
-  }, [localStream, pcReady]);
+  }, [localStream, pcVersion, interviewId]);
 
   // ─── Effect 3: Interviewer creates offer when candidate is present ───
   // Uses roomState.participants (React state) instead of socket events
   // to avoid timing issues with React Strict Mode double-mounting.
   useEffect(() => {
     const pc = peerConnectionRef.current;
-    if (!pcReady || !pc) return;
+    if (pcVersion === 0 || !pc) return;
     if (user?.role !== "interviewer") return;
-    if (hasCreatedOffer.current) return;
 
-    const hasCandidate = (roomState?.participants || []).some(
+    const candidate = (roomState?.participants || []).find(
       (p) => p.role === "candidate" && p.userId !== user?.id
     );
-    if (!hasCandidate) {
-      hasCreatedOffer.current = false;
+    if (!candidate) {
+      offeredCandidateSocketIdRef.current = null;
       return;
     }
 
-    hasCreatedOffer.current = true;
+    if (offeredCandidateSocketIdRef.current === candidate.socketId) return;
+    offeredCandidateSocketIdRef.current = candidate.socketId;
 
     const createOffer = async () => {
+      makingOfferRef.current = true;
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         const socket = getSocket();
-        socket.emit("webrtc-offer", { interviewId, offer });
+        socket.emit("webrtc-offer", { interviewId, offer: pc.localDescription });
         console.log("[WebRTC] Offer sent");
       } catch (err) {
         console.error("[WebRTC] Error creating offer:", err);
-        hasCreatedOffer.current = false; // allow retry
+        offeredCandidateSocketIdRef.current = null; // allow retry
+      } finally {
+        makingOfferRef.current = false;
       }
     };
 
     createOffer();
-  }, [pcReady, roomState.participants, user?.id, user?.role, interviewId]);
+  }, [pcVersion, roomState.participants, user?.id, user?.role, interviewId]);
 
   // ─── Effect 4: Clear remote stream when the other person leaves ──────
   useEffect(() => {
